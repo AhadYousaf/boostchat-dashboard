@@ -288,7 +288,7 @@ const Sidebar = ({ page, setPage, nodes, nodesLoading, selectedNode, setSelected
       
       <div style={{ padding:"8px 6px", flex:1, overflowY:"auto" }}>
         {!collapsed && <div style={{ fontSize:10, color:"#3a3a5a", padding:"4px 8px 4px", textTransform:"uppercase", letterSpacing:1.2 }}>Navigation</div>}
-        {[{id:"hub",label:"Hub",icon:"⊞"},{id:"bots",label:"Bots",icon:"🤖"},{id:"nodes",label:"Nodes",icon:"⬡"},...(isSuperadmin?[{id:"superadmin",label:"Superadmin",icon:"👑"}]:[])].map(item => (
+        {[{id:"hub",label:"Hub",icon:"⊞"},{id:"bots",label:"Bots",icon:"🤖"},{id:"nodes",label:"Nodes",icon:"⬡"},...(isSuperadmin?[{id:"superadmin",label:"Superadmin",icon:"👑"},{id:"system-logs",label:"System Logs",icon:"📡"}]:[])].map(item => (
           <button key={item.id} onClick={() => { setPage(item.id); setSelectedNode(null); }}
             style={{ width:"100%", display:"flex", alignItems:"center", gap:8, padding:"8px 10px", borderRadius:8, border:"none",
               background:page===item.id?"#6c4fd822":"transparent", color:page===item.id?"#a78bfa":"#c0c0e0",
@@ -3550,6 +3550,365 @@ const JoinPage = ({ token }) => {
     </div>
   );
 };
+// ─── LOGS: shared helpers ────────────────────────────────────────────────────
+// `now` is passed in (state set when data arrives) so render stays pure.
+const timeAgo = (iso, now) => {
+  const s = Math.max(0, (now - new Date(iso).getTime()) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  const d = Math.floor(s / 86400);
+  return d < 30 ? `${d}d ago` : new Date(iso).toLocaleDateString();
+};
+const dayLabel = (iso, now) => {
+  const day = (t) => { const x = new Date(t); x.setHours(0, 0, 0, 0); return x.getTime(); };
+  const diff = Math.round((day(now) - day(iso)) / 86400000);
+  if (diff === 0) return "Today";
+  if (diff === 1) return "Yesterday";
+  return new Date(iso).toLocaleDateString(undefined, { weekday:"long", month:"short", day:"numeric" });
+};
+const fullTime = (iso) => new Date(iso).toLocaleString();
+const Chip = ({ active, onClick, children }) => (
+  <button onClick={onClick} style={{ padding:"5px 12px", borderRadius:999, fontSize:12, fontWeight:600, cursor:"pointer",
+    border:`1px solid ${active ? "#6c4fd8" : "#2a2a3e"}`, background:active ? "#6c4fd833" : "transparent", color:active ? "#c4b5fd" : "#8080a0" }}>{children}</button>
+);
+const Toggle = ({ on, onChange, disabled, label }) => (
+  <button role="switch" aria-checked={on} aria-label={label} onClick={() => !disabled && onChange(!on)} disabled={disabled}
+    style={{ width:38, height:22, borderRadius:999, border:"none", padding:2, cursor:disabled ? "default" : "pointer", flexShrink:0,
+      background:on ? "#6c4fd8" : "#2a2a3e", opacity:disabled ? 0.6 : 1, transition:"background .15s" }}>
+    <span style={{ display:"block", width:18, height:18, borderRadius:"50%", background:"#fff", transform:`translateX(${on ? 16 : 0}px)`, transition:"transform .15s" }}/>
+  </button>
+);
+
+// ─── NODE ACTIVITY LOG (client view: the node owner's own node) ──────────────
+const CLIENT_EVENT_ICONS = {
+  "ticket.created":"🎫", "ticket.claimed":"🙋", "ticket.closed":"🔒", "ticket.cancelled":"✖", "ticket.reopened":"🔓",
+  "ticket.deleted":"🗑", "ticket.locked":"🔐", "ticket.unlocked":"🔓", "ticket.status_changed":"✏️",
+  "payment.recorded":"💰", "customer.banned":"🔨", "customer.unbanned":"✅",
+  "team.worker_added":"➕", "team.worker_removed":"➖", "team.cut_changed":"✂️",
+};
+const CLIENT_FILTERS = [["all","All activity"],["ticket","Tickets"],["payment","Payments"],["team","Team"],["moderation","Moderation"]];
+
+const NodeLogsPage = ({ selectedNode, nodes }) => {
+  const node = selectedNode || nodes[0];
+  const nodeId = node?.id;
+  const [category, setCategory] = useState("all");
+  const [view, setView] = useState({ key:null, data:null, logs:[], page:1, error:null });
+  const [now, setNow] = useState(() => Date.now());
+  const [tick, setTick] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const pageRef = useRef(1);
+  const key = `${nodeId}|${category}`;
+
+  useEffect(() => {
+    if (!nodeId) return;
+    let alive = true;
+    api(`/logs/node/${nodeId}?category=${category}&page=1&limit=50`)
+      .then(d => { if (!alive) return; pageRef.current = 1; setView({ key, data:d, logs:d.logs, page:1, error:null }); setNow(Date.now()); })
+      .catch(err => { if (alive) setView({ key, data:null, logs:[], page:1, error:err.message }); });
+    return () => { alive = false; };
+  }, [nodeId, category, key, tick]);
+
+  // Refresh every 30s while the user is on the first page
+  useEffect(() => {
+    const t = setInterval(() => { if (pageRef.current === 1 && document.visibilityState === "visible") setTick(x => x + 1); }, 30000);
+    return () => clearInterval(t);
+  }, []);
+
+  const loadMore = async () => {
+    setLoadingMore(true);
+    try {
+      const d = await api(`/logs/node/${nodeId}?category=${category}&page=${view.page + 1}&limit=50`);
+      pageRef.current = view.page + 1;
+      setView(v => ({ ...v, logs:[...v.logs, ...d.logs], page:v.page + 1, data:{ ...v.data, has_more:d.has_more } }));
+    } catch (err) { console.error(err); }
+    finally { setLoadingMore(false); }
+  };
+
+  const setEnabled = async (enabled) => {
+    setSaving(true);
+    try { await api(`/logs/node/${nodeId}/settings`, { method:"PUT", body:{ enabled } }); setTick(x => x + 1); }
+    catch (err) { console.error(err); }
+    finally { setSaving(false); }
+  };
+
+  const wrap = (children) => <div style={{ flex:1, overflowY:"auto", padding:"28px 32px" }}>{children}</div>;
+  if (!node) return wrap(<div style={{ ...S.card, padding:48, textAlign:"center", color:"#6060a0" }}>No nodes yet.</div>);
+
+  const loading = view.key !== key;
+  const data = view.key === key ? view.data : null;
+  const notOwner = view.key === key && view.error === "Node not found";
+
+  // Group into days for the timeline
+  const groups = [];
+  for (const e of view.key === key ? view.logs : []) {
+    const label = dayLabel(e.created_at, now);
+    if (!groups.length || groups[groups.length - 1].label !== label) groups.push({ label, items:[] });
+    groups[groups.length - 1].items.push(e);
+  }
+
+  return wrap(<>
+    <div style={{ display:"flex", alignItems:"flex-start", justifyContent:"space-between", gap:16, flexWrap:"wrap", marginBottom:20 }}>
+      <div>
+        <h1 style={{ margin:"0 0 4px", fontSize:22, fontWeight:800 }}>Activity Log</h1>
+        <p style={{ margin:0, color:"#6060a0", fontSize:13 }}>Tickets, payments and team actions on <span style={{ color:"#a78bfa", fontWeight:700 }}>{node.name}</span>.</p>
+      </div>
+      <div style={{ display:"flex", alignItems:"center", gap:12 }}>
+        {data?.can_configure && (
+          <label style={{ display:"flex", alignItems:"center", gap:8, fontSize:12, color:"#a0a0c0" }}>
+            Show activity log
+            <Toggle on={!!data.enabled} onChange={setEnabled} disabled={saving} label="Show activity log"/>
+          </label>
+        )}
+        {data && <span style={{ fontSize:11, color:"#5050a0" }}>Updated {timeAgo(now, now)}</span>}
+        <button onClick={() => setTick(x => x + 1)} style={{ ...S.btnOutline, fontSize:12 }}>↻ Refresh</button>
+      </div>
+    </div>
+
+    {notOwner ? (
+      <div style={{ ...S.card, padding:40, textAlign:"center", color:"#8080a0" }}>
+        <div style={{ fontSize:28, marginBottom:10 }}>🔒</div>
+        <div style={{ fontWeight:700, color:"#c0c0e0", marginBottom:4 }}>Only the node owner can view this activity log.</div>
+      </div>
+    ) : view.key === key && view.error ? (
+      <div style={{ ...S.card, padding:24, color:"#f87171" }}>Couldn't load the activity log: {view.error}</div>
+    ) : loading ? (
+      <div style={{ display:"flex", gap:10, alignItems:"center", padding:32, color:"#6060a0" }}><Spinner/> Loading activity…</div>
+    ) : !data.enabled && data.can_configure ? (
+      <div style={{ ...S.card, padding:40, textAlign:"center" }}>
+        <div style={{ fontSize:28, marginBottom:10, opacity:0.7 }}>🙈</div>
+        <div style={{ fontWeight:700, fontSize:15, marginBottom:6 }}>The activity log is hidden for this node</div>
+        <p style={{ margin:"0 auto 16px", maxWidth:420, color:"#7070a0", fontSize:13, lineHeight:1.6 }}>
+          Activity is still being recorded in the background — turn the log back on any time to see everything, including what happened while it was hidden.
+        </p>
+        <button onClick={() => setEnabled(true)} disabled={saving} style={{ ...S.btn(), margin:"0 auto" }}>Show activity log</button>
+      </div>
+    ) : (
+      <>
+        <div style={{ display:"flex", gap:8, flexWrap:"wrap", marginBottom:16 }}>
+          {CLIENT_FILTERS.map(([id, label]) => <Chip key={id} active={category === id} onClick={() => setCategory(id)}>{label}</Chip>)}
+        </div>
+        {!data.enabled && <div style={{ ...S.card, padding:"10px 14px", marginBottom:12, fontSize:12, color:"#f59e0b" }}>The owner has hidden this log — you're seeing it as an operator.</div>}
+        {groups.length === 0 ? (
+          <div style={{ ...S.card, padding:40, textAlign:"center", color:"#6060a0" }}>No activity yet{category !== "all" ? " in this category" : ""}.</div>
+        ) : groups.map(g => (
+          <div key={g.label} style={{ marginBottom:18 }}>
+            <div style={{ fontSize:11, fontWeight:700, letterSpacing:1.2, textTransform:"uppercase", color:"#5a5a80", margin:"0 0 8px 4px" }}>{g.label}</div>
+            <div style={S.card}>
+              {g.items.map((e, i) => {
+                const showActor = e.actor_name && !e.message.includes(e.actor_name);
+                return (
+                  <div key={e.id} style={{ display:"flex", gap:12, padding:"12px 16px", borderTop:i ? "1px solid #1e1e2e" : "none", alignItems:"flex-start" }}>
+                    <div aria-hidden="true" style={{ width:30, height:30, borderRadius:8, background:"#1e1e2e", display:"flex", alignItems:"center", justifyContent:"center", fontSize:14, flexShrink:0 }}>
+                      {CLIENT_EVENT_ICONS[e.event] || "•"}
+                    </div>
+                    <div style={{ flex:1, minWidth:0 }}>
+                      <div style={{ fontSize:13, color:"#e2e2f0", lineHeight:1.45 }}>{e.message}</div>
+                      <div style={{ fontSize:11, color:"#6a6a90", marginTop:3, display:"flex", gap:8, flexWrap:"wrap", alignItems:"center" }}>
+                        {showActor && <span>by {e.actor_name}</span>}
+                        {e.details?.via && <span>via {e.details.via}</span>}
+                        {e.details?.approximate && <span title="Recorded before activity logging existed — the exact payment time isn't known" style={S.badge("#f59e0b")}>approx. time</span>}
+                      </div>
+                    </div>
+                    <span title={fullTime(e.created_at)} style={{ fontSize:11, color:"#6a6a90", whiteSpace:"nowrap", flexShrink:0 }}>{timeAgo(e.created_at, now)}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+        {data.has_more && (
+          <button onClick={loadMore} disabled={loadingMore} style={{ ...S.btnOutline, display:"block", margin:"4px auto 0" }}>{loadingMore ? "Loading…" : "Load older activity"}</button>
+        )}
+        <p style={{ textAlign:"center", fontSize:11, color:"#4a4a70", marginTop:16 }}>Activity is kept for {data.retention_days} days.</p>
+      </>
+    )}
+  </>);
+};
+
+// ─── SYSTEM LOGS (operator view: superadmins only) ───────────────────────────
+const LEVEL_STYLE = {
+  error: { color:"#f87171", icon:"⛔", label:"Error" },
+  warn:  { color:"#f59e0b", icon:"⚠", label:"Warning" },
+  info:  { color:"#60a5fa", icon:"ℹ", label:"Info" },
+};
+const OP_CATEGORIES = [["all","All"],["forward","Forwarding"],["permission","Permissions"],["channel_cap","Channel cap"],["bot","Bots"],["channel","Channels"],["ping","Pings"],["alert","Alerts"],["job","Checks"],["other","Other"]];
+const OP_LEVELS = [["problems","Errors + warnings"],["error","Errors"],["warn","Warnings"],["info","Info"],["all","Everything"]];
+// Status (never a series color) + icon + label, per the reserved-status rule
+const channelStatus = (c) => c.count >= 195 ? { ...LEVEL_STYLE.error, label:"Critical" } : c.count >= 180 ? { ...LEVEL_STYLE.warn, label:"Near limit" } : { color:"#34d398", icon:"✓", label:"OK" };
+
+const SystemLogsPage = () => {
+  const [level, setLevel] = useState("problems");
+  const [category, setCategory] = useState("all");
+  const [nodeFilter, setNodeFilter] = useState("");
+  const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
+  const [view, setView] = useState({ key:null, data:null, logs:[], page:1, error:null });
+  const [now, setNow] = useState(() => Date.now());
+  const [tick, setTick] = useState(0);
+  const [open, setOpen] = useState(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const pageRef = useRef(1);
+  const qs = `level=${level}&category=${category}${nodeFilter ? `&node_id=${nodeFilter}` : ""}${query ? `&q=${encodeURIComponent(query)}` : ""}`;
+
+  useEffect(() => {
+    let alive = true;
+    api(`/logs/operator?${qs}&page=1&limit=50`)
+      .then(d => { if (!alive) return; pageRef.current = 1; setView({ key:qs, data:d, logs:d.logs, page:1, error:null }); setNow(Date.now()); })
+      .catch(err => { if (alive) setView({ key:qs, data:null, logs:[], page:1, error:err.message }); });
+    return () => { alive = false; };
+  }, [qs, tick]);
+
+  useEffect(() => {
+    const t = setInterval(() => { if (pageRef.current === 1 && document.visibilityState === "visible") setTick(x => x + 1); }, 30000);
+    return () => clearInterval(t);
+  }, []);
+  // Debounce the search box
+  useEffect(() => { const t = setTimeout(() => setQuery(search.trim()), 350); return () => clearTimeout(t); }, [search]);
+
+  const loadMore = async () => {
+    setLoadingMore(true);
+    try {
+      const d = await api(`/logs/operator?${qs}&page=${view.page + 1}&limit=50`);
+      pageRef.current = view.page + 1;
+      setView(v => ({ ...v, logs:[...v.logs, ...d.logs], page:v.page + 1, data:{ ...v.data, has_more:d.has_more } }));
+    } catch (err) { console.error(err); }
+    finally { setLoadingMore(false); }
+  };
+
+  const data = view.data;
+  const loading = view.key !== qs;
+  const summary = data?.summary;
+  const topCategory = summary?.by_category?.[0];
+  const catLabel = Object.fromEntries(OP_CATEGORIES);
+  // Node options: whatever nodes appear in channel checks or the current results
+  const nodeOptions = new Map();
+  (data?.channel_counts || []).forEach(c => c.node_id && nodeOptions.set(c.node_id, c.node_name));
+  (view.logs || []).forEach(l => l.node_id && nodeOptions.set(l.node_id, l.node_name));
+
+  return (
+    <div style={{ flex:1, overflowY:"auto", padding:"28px 32px" }}>
+      <div style={{ display:"flex", alignItems:"flex-start", justifyContent:"space-between", gap:16, flexWrap:"wrap", marginBottom:20 }}>
+        <div>
+          <h1 style={{ margin:"0 0 4px", fontSize:22, fontWeight:800 }}>System Logs</h1>
+          <p style={{ margin:0, color:"#6060a0", fontSize:13 }}>Failures across every node: forwarding, permissions, channel limits, bot connections. Repeats are grouped.</p>
+        </div>
+        <div style={{ display:"flex", alignItems:"center", gap:12 }}>
+          {data && <span style={{ fontSize:11, color:"#5050a0" }}>Updated {timeAgo(now, now)}</span>}
+          <button onClick={() => setTick(x => x + 1)} style={{ ...S.btnOutline, fontSize:12 }}>↻ Refresh</button>
+        </div>
+      </div>
+
+      {/* Headline numbers — stat tiles, not a chart */}
+      <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit, minmax(170px, 1fr))", gap:12, marginBottom:16 }}>
+        {[
+          { ...LEVEL_STYLE.error, label:"Errors · 24h", value:summary?.errors_24h },
+          { ...LEVEL_STYLE.warn, label:"Warnings · 24h", value:summary?.warnings_24h },
+          { label:"Nodes affected · 24h", value:summary?.nodes_affected_24h, icon:"⬡", color:"#a78bfa" },
+          { label:"Top issue · 24h", value:topCategory ? (catLabel[topCategory.category] || topCategory.category) : "None", sub:topCategory ? `${topCategory.count} occurrence${topCategory.count === 1 ? "" : "s"}` : "All quiet", icon:"◎", color:"#a78bfa" },
+        ].map(t => (
+          <div key={t.label} style={{ ...S.card, padding:"14px 16px" }}>
+            <div style={{ fontSize:10, textTransform:"uppercase", letterSpacing:1.4, color:"#6a6a90", fontWeight:700, display:"flex", alignItems:"center", gap:6 }}>
+              <span aria-hidden="true" style={{ color:t.color }}>{t.icon}</span>{t.label}
+            </div>
+            <div style={{ fontSize:typeof t.value === "number" ? 28 : 18, fontWeight:800, color:"#e2e2f0", marginTop:6 }}>{t.value ?? "—"}</div>
+            {t.sub && <div style={{ fontSize:11, color:"#6a6a90", marginTop:2 }}>{t.sub}</div>}
+          </div>
+        ))}
+      </div>
+
+      {/* Revolt channel usage per node (limit 200) */}
+      <div style={{ ...S.card, padding:"14px 16px", marginBottom:20 }}>
+        <div style={{ display:"flex", justifyContent:"space-between", alignItems:"baseline", marginBottom:10 }}>
+          <div style={{ fontWeight:700, fontSize:13 }}>Revolt channel usage</div>
+          <div style={{ fontSize:11, color:"#6a6a90" }}>Limit 200 per server · warn at 180 · checked hourly</div>
+        </div>
+        {!data?.channel_counts?.length ? (
+          <div style={{ fontSize:12, color:"#6a6a90" }}>No reading yet — the first hourly check runs about 2 minutes after the backend starts.</div>
+        ) : data.channel_counts.map(c => {
+          const st = channelStatus(c);
+          const pct = Math.min(100, (c.count / c.limit) * 100);
+          return (
+            <div key={c.guild_id} title={`${c.node_name}: ${c.count}/${c.limit} channels · checked ${fullTime(c.checked_at)}`}
+              style={{ display:"grid", gridTemplateColumns:"minmax(110px,180px) 1fr auto", gap:12, alignItems:"center", padding:"6px 0" }}>
+              <span style={{ fontSize:12, color:"#c0c0e0", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{c.node_name}</span>
+              <div role="meter" aria-valuemin={0} aria-valuemax={c.limit} aria-valuenow={c.count} aria-label={`${c.node_name} channel usage`}
+                style={{ height:8, borderRadius:4, background:"#22223a", overflow:"hidden" }}>
+                <div style={{ width:`${pct}%`, height:"100%", background:st.color, borderRadius:4 }}/>
+              </div>
+              <span style={{ fontSize:12, color:"#c0c0e0", whiteSpace:"nowrap", minWidth:150, textAlign:"right" }}>
+                {c.count}/{c.limit} <span style={{ color:"#8080a0" }}>· <span aria-hidden="true" style={{ color:st.color }}>{st.icon}</span> {st.label}</span>
+              </span>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Filters — one row above the list */}
+      <div style={{ display:"flex", gap:10, flexWrap:"wrap", alignItems:"center", marginBottom:10 }}>
+        <select value={level} onChange={e => setLevel(e.target.value)} style={{ ...S.input, width:"auto" }} aria-label="Severity">
+          {OP_LEVELS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+        </select>
+        <select value={nodeFilter} onChange={e => setNodeFilter(e.target.value)} style={{ ...S.input, width:"auto" }} aria-label="Node">
+          <option value="">All nodes</option>
+          {[...nodeOptions].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+        </select>
+        <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search messages…" style={{ ...S.input, width:220 }} aria-label="Search"/>
+      </div>
+      <div style={{ display:"flex", gap:8, flexWrap:"wrap", marginBottom:14 }}>
+        {OP_CATEGORIES.map(([id, label]) => <Chip key={id} active={category === id} onClick={() => setCategory(id)}>{label}</Chip>)}
+      </div>
+
+      {view.key === qs && view.error ? (
+        <div style={{ ...S.card, padding:24, color:"#f87171" }}>Couldn't load system logs: {view.error}</div>
+      ) : loading ? (
+        <div style={{ display:"flex", gap:10, alignItems:"center", padding:32, color:"#6060a0" }}><Spinner/> Loading…</div>
+      ) : view.logs.length === 0 ? (
+        <div style={{ ...S.card, padding:40, textAlign:"center", color:"#6a6a90" }}>✓ Nothing here — no matching events in the last {data.retention_days} days.</div>
+      ) : (
+        <div style={S.card}>
+          {view.logs.map((e, i) => {
+            const lv = LEVEL_STYLE[e.level] || LEVEL_STYLE.info;
+            const isOpen = open === e.id;
+            const { hint, ...rest } = e.details || {};
+            return (
+              <div key={e.id} style={{ borderTop:i ? "1px solid #1e1e2e" : "none", borderLeft:`3px solid ${lv.color}` }}>
+                <button onClick={() => setOpen(isOpen ? null : e.id)} aria-expanded={isOpen}
+                  style={{ width:"100%", textAlign:"left", background:"transparent", border:"none", color:"inherit", cursor:"pointer", padding:"12px 16px", display:"flex", gap:12, alignItems:"flex-start", fontFamily:"inherit" }}>
+                  <span title={lv.label} style={{ ...S.badge(lv.color), flexShrink:0 }}><span aria-hidden="true">{lv.icon}</span> {lv.label}</span>
+                  <div style={{ flex:1, minWidth:0 }}>
+                    <div style={{ fontSize:13, color:"#e2e2f0", lineHeight:1.45 }}>{e.message}</div>
+                    <div style={{ fontSize:11, color:"#6a6a90", marginTop:4, display:"flex", gap:8, flexWrap:"wrap", alignItems:"center" }}>
+                      <span style={S.badge("#8080a0")}>{catLabel[e.category] || e.category}</span>
+                      <span>{e.node_name || "Platform"}</span>
+                      {e.ticket_number && <span>ticket #{e.ticket_number}</span>}
+                      {e.count > 1 && <span style={{ color:"#c0c0e0", fontWeight:700 }}>×{e.count} · first {timeAgo(e.created_at, now)}</span>}
+                    </div>
+                    {hint && <div style={{ fontSize:12, color:"#c4b5fd", marginTop:6, lineHeight:1.5 }}>💡 {hint}</div>}
+                  </div>
+                  <span title={fullTime(e.last_seen_at)} style={{ fontSize:11, color:"#6a6a90", whiteSpace:"nowrap", flexShrink:0 }}>{timeAgo(e.last_seen_at, now)} {isOpen ? "▾" : "▸"}</span>
+                </button>
+                {isOpen && (
+                  <div style={{ padding:"0 16px 14px 16px", overflowX:"auto" }}>
+                    <pre style={{ margin:0, fontSize:11, color:"#a0a0c0", background:"#0f0f18", border:"1px solid #1e1e2e", borderRadius:8, padding:12, whiteSpace:"pre-wrap", wordBreak:"break-word" }}>
+{JSON.stringify({ event:e.event, first_seen:e.created_at, last_seen:e.last_seen_at, count:e.count, ...rest }, null, 2)}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {data?.has_more && !loading && (
+        <button onClick={loadMore} disabled={loadingMore} style={{ ...S.btnOutline, display:"block", margin:"12px auto 0" }}>{loadingMore ? "Loading…" : "Load more"}</button>
+      )}
+      {data && <p style={{ textAlign:"center", fontSize:11, color:"#4a4a70", marginTop:16 }}>Operator events are kept for {data.retention_days} days.</p>}
+    </div>
+  );
+};
+
 // ─── SUPERADMIN PAGE ──────────────────────────────────────────────────────────
 function SuperadminPage() {
   const LAUNCH_DATE = new Date("2026-05-27");
@@ -3811,7 +4170,7 @@ export default function App() {
   const getInitialPage = () => {
     const hash = window.location.hash.replace('#', '');
     if (hash.startsWith('node-detail:')) return 'node-detail';
-    const validPages = ['hub','bots','nodes','node-detail','customers','tickets','analytics','settings','reports','logs','notifications','superadmin'];
+    const validPages = ['hub','bots','nodes','node-detail','customers','tickets','analytics','settings','reports','logs','notifications','superadmin','system-logs'];
     return validPages.includes(hash) ? hash : 'hub';
   };
   const getInitialNodeId = () => {
@@ -3890,7 +4249,7 @@ export default function App() {
 
   const handleLogout = () => { localStorage.removeItem("oc_token"); setUser(null); setNodes([]); setPage("hub"); };
 
-  const fullHeight = ["tickets","analytics","logs"].includes(page);
+  const fullHeight = ["tickets","analytics","logs","system-logs"].includes(page);
 
   if (!authChecked) return (
     <div style={{ ...S.root, alignItems:"center", justifyContent:"center" }}>
@@ -3917,7 +4276,8 @@ export default function App() {
       case "analytics": return <AnalyticsPage selectedNode={selectedNode} nodes={nodes}/>;
       case "settings": return <SettingsPage user={user} onUpdate={(u) => setUser(u)}/>;
       case "reports": return <div style={{ padding:"32px" }}><h1 style={{ fontSize:24, fontWeight:800, marginBottom:16 }}>Reports</h1><div style={{ ...S.card, padding:"48px", textAlign:"center", color:"#4040a0" }}>Report generation coming soon.</div></div>;
-      case "logs": return <div style={{ padding:"32px" }}><h1 style={{ fontSize:24, fontWeight:800, marginBottom:16 }}>Logs</h1><div style={{ ...S.card, padding:"48px", textAlign:"center", color:"#4040a0" }}>System logs coming soon.</div></div>;
+      case "logs": return <NodeLogsPage selectedNode={selectedNode} nodes={nodes}/>;
+      case "system-logs": return isSuperadmin ? <SystemLogsPage/> : <div style={{ padding:"32px", color:"#9090c0" }}>Access denied.</div>;
       case "superadmin": return isSuperadmin ? <SuperadminPage/> : <div style={{ padding:"32px", color:"#9090c0" }}>Access denied.</div>;
       default: return <HubPage user={user} nodes={nodes} setPage={setPage} setSelectedNode={setSelectedNode} onReorderNodes={reorderNodes}/>;
     }
