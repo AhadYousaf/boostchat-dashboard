@@ -36,6 +36,45 @@ const Spinner = ({ size = 20 }) => (
   <div style={{ width:size, height:size, border:`2px solid #2a2a3e`, borderTop:`2px solid #a78bfa`, borderRadius:"50%", animation:"spin 0.8s linear infinite", flexShrink:0 }}/>
 );
 
+// ─── NODE AVATAR ─────────────────────────────────────────────────────────────
+// Shows the node's Revolt server icon, falling back to the node's first letter
+// when there's no icon, the lookup fails, or the image fails to load.
+const nodeIconCache = new Map(); // nodeId -> Promise<string|null>, shared by every avatar
+const fetchNodeIcon = (nodeId) => {
+  if (!nodeIconCache.has(nodeId)) {
+    nodeIconCache.set(nodeId, api(`/nodes/${nodeId}/revolt-icon`)
+      .then(d => d.icon_url || null)
+      .catch(() => { nodeIconCache.delete(nodeId); return null; })); // retry on next mount
+  }
+  return nodeIconCache.get(nodeId);
+};
+
+const NodeAvatar = ({ node, size = 26, radius = 7, fontSize = 12, style = {} }) => {
+  const nodeId = node?.id;
+  // State is tagged with the node/url it belongs to, so switching nodes never shows a stale icon.
+  const [icon, setIcon] = useState({ nodeId:null, url:null });
+  const [loadedUrl, setLoadedUrl] = useState(null);
+  const [failedUrl, setFailedUrl] = useState(null);
+  useEffect(() => {
+    if (!nodeId) return;
+    let alive = true;
+    fetchNodeIcon(nodeId).then(url => { if (alive) setIcon({ nodeId, url }); });
+    return () => { alive = false; };
+  }, [nodeId]);
+  const url = icon.nodeId === nodeId ? icon.url : null;
+  const letter = (node?.name || "").trim().charAt(0).toUpperCase() || "?";
+  const showImg = url && loadedUrl === url && failedUrl !== url;
+  return (
+    <div style={{ width:size, height:size, borderRadius:radius, display:"flex", alignItems:"center", justifyContent:"center", fontWeight:800, fontSize, flexShrink:0, overflow:"hidden", ...style }}>
+      {url && failedUrl !== url && (
+        <img src={url} alt={node?.name || ""} onLoad={() => setLoadedUrl(url)} onError={() => setFailedUrl(url)}
+          style={{ width:"100%", height:"100%", objectFit:"cover", display:showImg ? "block" : "none" }}/>
+      )}
+      {!showImg && letter}
+    </div>
+  );
+};
+
 // ─── LOGIN PAGE ───────────────────────────────────────────────────────────────
 const LoginPage = ({ onLogin }) => {
   const [form, setForm] = useState({ username:"", password:"" });
@@ -221,9 +260,8 @@ const Sidebar = ({ page, setPage, nodes, nodesLoading, selectedNode, setSelected
                   <button onClick={() => { setSelectedNode(isOpen?null:node); setPage(isOpen?"nodes":"node-detail"); }}
                     style={{ width:"100%", display:"flex", alignItems:"center", gap:8, padding:"7px 10px", borderRadius:8, border:"none",
                       background:isOpen?"#6c4fd822":"transparent", color:isOpen?"#a78bfa":"#c0c0e0", cursor:"pointer", fontSize:13, marginBottom:2 }}>
-                    <div style={{ width:26, height:26, borderRadius:7, background:isOpen?"#6c4fd833":"#1e1e2e", border:isOpen?"1px solid #6c4fd855":"1px solid #2a2a3e", display:"flex", alignItems:"center", justifyContent:"center", fontWeight:800, fontSize:12, flexShrink:0, color:isOpen?"#a78bfa":"#c0c0e0" }}>
-                      {node.name[0].toUpperCase()}
-                    </div>
+                    <NodeAvatar node={node} size={26} radius={7} fontSize={12}
+                      style={{ background:isOpen?"#6c4fd833":"#1e1e2e", border:isOpen?"1px solid #6c4fd855":"1px solid #2a2a3e", color:isOpen?"#a78bfa":"#c0c0e0" }}/>
                     <span style={{ flex:1, textAlign:"left" }}>{node.name}</span>
                     <span style={{ color:"#6060a0", fontSize:11 }}>{isOpen?"▼":"›"}</span>
                   </button>
@@ -345,7 +383,7 @@ const HubPage = ({ user, nodes, setPage, setSelectedNode }) => {
         ) : nodes.map(node => (
           <div key={node.id} onClick={() => { setSelectedNode(node); setPage("node-detail"); }}
             style={{ padding:"12px 18px", borderBottom:"1px solid #1a1a2a", display:"flex", alignItems:"center", gap:12, cursor:"pointer" }}>
-            <div style={{ width:34, height:34, borderRadius:9, background:"#1e1e2e", border:"1px solid #2a2a3e", display:"flex", alignItems:"center", justifyContent:"center", fontWeight:800, fontSize:14, flexShrink:0 }}>{node.name[0].toUpperCase()}</div>
+            <NodeAvatar node={node} size={34} radius={9} fontSize={14} style={{ background:"#1e1e2e", border:"1px solid #2a2a3e" }}/>
             <div style={{ flex:1 }}>
               <div style={{ fontSize:13, fontWeight:700 }}>{node.name}</div>
               <div style={{ fontSize:11, color:"#5050a0" }}>{node.type} · {node.timezone}</div>
@@ -1783,9 +1821,12 @@ const NodeDetailPage = ({ node, setPage, refreshNodes, initialTab }) => {
         <span onClick={() => setPage("nodes")} style={{ cursor:"pointer", color:"#a78bfa" }}>Nodes</span> / <span>{node.name}</span>
       </div>
       <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:20 }}>
-        <div>
-          <h1 style={{ margin:"0 0 4px", fontSize:22, fontWeight:800 }}>{node.name}</h1>
-          <p style={{ margin:0, color:"#6060a0", fontSize:13 }}>Manage, customize and configure your BoostChat node.</p>
+        <div style={{ display:"flex", alignItems:"center", gap:14 }}>
+          <NodeAvatar node={node} size={48} radius={12} fontSize={20} style={{ background:"#1e1e2e", border:"1px solid #2a2a3e", color:"#a78bfa" }}/>
+          <div>
+            <h1 style={{ margin:"0 0 4px", fontSize:22, fontWeight:800 }}>{node.name}</h1>
+            <p style={{ margin:0, color:"#6060a0", fontSize:13 }}>Manage, customize and configure your BoostChat node.</p>
+          </div>
         </div>
         <div style={{ display:"flex", gap:8 }}>
           <button onClick={() => { setInviteModal(true); setInviteUrl(""); }}
