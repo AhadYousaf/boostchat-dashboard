@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 
 // ─── CONFIG ──────────────────────────────────────────────────────────────────
 const API = "https://onechat-backend-production.up.railway.app/api";
@@ -73,6 +73,57 @@ const NodeAvatar = ({ node, size = 26, radius = 7, fontSize = 12, style = {} }) 
       {!showImg && letter}
     </div>
   );
+};
+
+// ─── NODE DRAG-TO-REORDER ────────────────────────────────────────────────────
+// Native HTML5 drag-and-drop over a node list. onReorder receives the new array.
+const useNodeDrag = (nodes, onReorder) => {
+  const [dragId, setDragId] = useState(null);
+  const [overId, setOverId] = useState(null);
+  const indexOf = (id) => nodes.findIndex(n => n.id === id);
+  const reset = () => { setDragId(null); setOverId(null); };
+
+  const itemProps = (node) => !onReorder ? {} : {
+    draggable: true,
+    title: "Drag to reorder",
+    onDragStart: e => {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", node.id); // required for Firefox to start a drag
+      setDragId(node.id);
+    },
+    onDragOver: e => {
+      if (!dragId) return; // ignore drags that didn't start from this list
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      if (overId !== node.id) setOverId(node.id);
+    },
+    onDrop: e => {
+      e.preventDefault();
+      const from = indexOf(dragId), to = indexOf(node.id);
+      if (from >= 0 && to >= 0 && from !== to) {
+        const next = [...nodes];
+        const [moved] = next.splice(from, 1);
+        next.splice(to, 0, moved);
+        onReorder(next);
+      }
+      reset();
+    },
+    onDragEnd: reset,
+  };
+
+  // Where the dragged node will land relative to this one: a line above or below it.
+  const dropEdge = (node) => {
+    if (!dragId || overId !== node.id || dragId === node.id) return null;
+    return indexOf(dragId) < indexOf(node.id) ? "bottom" : "top";
+  };
+  const dragStyle = (node) => {
+    const edge = dropEdge(node);
+    return {
+      opacity: dragId === node.id ? 0.4 : 1,
+      boxShadow: edge === "top" ? "inset 0 2px 0 #a78bfa" : edge === "bottom" ? "inset 0 -2px 0 #a78bfa" : "none",
+    };
+  };
+  return { itemProps, dragStyle };
 };
 
 // ─── LOGIN PAGE ───────────────────────────────────────────────────────────────
@@ -226,7 +277,8 @@ const TopBar = ({ user, onLogout, showNotifs, setShowNotifs, setPage, setSelecte
 );
 
 // ─── SIDEBAR ─────────────────────────────────────────────────────────────────
-const Sidebar = ({ page, setPage, nodes, nodesLoading, selectedNode, setSelectedNode, collapsed, setCollapsed, isSuperadmin }) => {
+const Sidebar = ({ page, setPage, nodes, nodesLoading, selectedNode, setSelectedNode, collapsed, setCollapsed, isSuperadmin, onReorderNodes }) => {
+  const nodeDrag = useNodeDrag(nodes, onReorderNodes);
   const profilePages = ["settings","notifications"];
   const isProfilePage = profilePages.includes(page);
   const [profileOpen, setProfileOpen] = useState(isProfilePage);
@@ -256,7 +308,7 @@ const Sidebar = ({ page, setPage, nodes, nodesLoading, selectedNode, setSelected
             ) : nodes.map(node => {
               const isOpen = selectedNode?.id === node.id;
               return (
-                <div key={node.id}>
+                <div key={node.id} {...nodeDrag.itemProps(node)} style={{ borderRadius:8, ...nodeDrag.dragStyle(node) }}>
                   <button onClick={() => { setSelectedNode(isOpen?null:node); setPage(isOpen?"nodes":"node-detail"); }}
                     style={{ width:"100%", display:"flex", alignItems:"center", gap:8, padding:"7px 10px", borderRadius:8, border:"none",
                       background:isOpen?"#6c4fd822":"transparent", color:isOpen?"#a78bfa":"#c0c0e0", cursor:"pointer", fontSize:13, marginBottom:2 }}>
@@ -317,8 +369,9 @@ const Sidebar = ({ page, setPage, nodes, nodesLoading, selectedNode, setSelected
 };
 
 // ─── HUB PAGE ────────────────────────────────────────────────────────────────
-const HubPage = ({ user, nodes, setPage, setSelectedNode }) => {
+const HubPage = ({ user, nodes, setPage, setSelectedNode, onReorderNodes }) => {
   const [stats, setStats] = useState(null);
+  const nodeDrag = useNodeDrag(nodes, onReorderNodes);
   const [toast, setToast] = useState(true);
   useEffect(() => {
     setTimeout(() => setToast(false), 4000);
@@ -381,8 +434,9 @@ const HubPage = ({ user, nodes, setPage, setSelectedNode }) => {
             <button onClick={() => setPage("nodes")} style={{ ...S.btn(), margin:"0 auto" }}>+ Create Node</button>
           </div>
         ) : nodes.map(node => (
-          <div key={node.id} onClick={() => { setSelectedNode(node); setPage("node-detail"); }}
-            style={{ padding:"12px 18px", borderBottom:"1px solid #1a1a2a", display:"flex", alignItems:"center", gap:12, cursor:"pointer" }}>
+          <div key={node.id} onClick={() => { setSelectedNode(node); setPage("node-detail"); }} {...nodeDrag.itemProps(node)}
+            style={{ padding:"12px 18px", borderBottom:"1px solid #1a1a2a", display:"flex", alignItems:"center", gap:12, cursor:"pointer", ...nodeDrag.dragStyle(node) }}>
+            {onReorderNodes && <span aria-hidden="true" style={{ color:"#3a3a5a", fontSize:14, cursor:"grab", userSelect:"none", marginLeft:-6 }}>⠿</span>}
             <NodeAvatar node={node} size={34} radius={9} fontSize={14} style={{ background:"#1e1e2e", border:"1px solid #2a2a3e" }}/>
             <div style={{ flex:1 }}>
               <div style={{ fontSize:13, fontWeight:700 }}>{node.name}</div>
@@ -3816,6 +3870,17 @@ export default function App() {
 
   useEffect(() => { loadNodes(); }, [loadNodes]);
 
+  // Per-user node order: update the view immediately, then save. Saves run one at a
+  // time so rapid drags can't land out of order; a failed save restores the server's order.
+  const orderSaveChain = useRef(Promise.resolve());
+  const reorderNodes = useCallback((newNodes) => {
+    setNodes(newNodes);
+    const node_ids = newNodes.map(n => n.id);
+    orderSaveChain.current = orderSaveChain.current
+      .then(() => api("/nodes/order", { method:"PUT", body:{ node_ids } }))
+      .catch(err => { console.error("Failed to save node order:", err); loadNodes(); });
+  }, [loadNodes]);
+
   useEffect(() => {
     if (initialNodeId && nodes.length > 0 && !selectedNode) {
       const found = nodes.find(n => n.id === initialNodeId);
@@ -3843,7 +3908,7 @@ export default function App() {
 
   const renderPage = () => {
     switch(page) {
-      case "hub": return <HubPage user={user} nodes={nodes} setPage={setPage} setSelectedNode={setSelectedNode}/>;
+      case "hub": return <HubPage user={user} nodes={nodes} setPage={setPage} setSelectedNode={setSelectedNode} onReorderNodes={reorderNodes}/>;
       case "bots": return <BotsPage nodes={nodes} refreshNodes={loadNodes}/>;
       case "nodes": return <NodesPage nodes={nodes} nodesLoading={nodesLoading} refreshNodes={loadNodes} setSelectedNode={setSelectedNode} setPage={setPage}/>;
       case "node-detail": return selectedNode?<NodeDetailPage node={selectedNode} setPage={setPage} refreshNodes={loadNodes} initialTab={initialNodeTab}/>:null;
@@ -3854,7 +3919,7 @@ export default function App() {
       case "reports": return <div style={{ padding:"32px" }}><h1 style={{ fontSize:24, fontWeight:800, marginBottom:16 }}>Reports</h1><div style={{ ...S.card, padding:"48px", textAlign:"center", color:"#4040a0" }}>Report generation coming soon.</div></div>;
       case "logs": return <div style={{ padding:"32px" }}><h1 style={{ fontSize:24, fontWeight:800, marginBottom:16 }}>Logs</h1><div style={{ ...S.card, padding:"48px", textAlign:"center", color:"#4040a0" }}>System logs coming soon.</div></div>;
       case "superadmin": return isSuperadmin ? <SuperadminPage/> : <div style={{ padding:"32px", color:"#9090c0" }}>Access denied.</div>;
-      default: return <HubPage user={user} nodes={nodes} setPage={setPage} setSelectedNode={setSelectedNode}/>;
+      default: return <HubPage user={user} nodes={nodes} setPage={setPage} setSelectedNode={setSelectedNode} onReorderNodes={reorderNodes}/>;
     }
   };
 
@@ -3874,7 +3939,7 @@ export default function App() {
       `}</style>
       <TopBar user={user} onLogout={handleLogout} showNotifs={showNotifs} setShowNotifs={setShowNotifs} setPage={setPage} setSelectedNode={setSelectedNode} showUserMenu={showUserMenu} setShowUserMenu={setShowUserMenu}/>
       <div style={{ display:"flex", flex:1, overflow:"hidden" }}>
-        <Sidebar page={page} setPage={setPage} nodes={nodes} nodesLoading={nodesLoading} selectedNode={selectedNode} setSelectedNode={setSelectedNode} collapsed={collapsed} setCollapsed={setCollapsed} isSuperadmin={isSuperadmin}/>
+        <Sidebar page={page} setPage={setPage} nodes={nodes} nodesLoading={nodesLoading} selectedNode={selectedNode} setSelectedNode={setSelectedNode} collapsed={collapsed} setCollapsed={setCollapsed} isSuperadmin={isSuperadmin} onReorderNodes={reorderNodes}/>
         <div style={{ flex:1, overflowY:fullHeight?"hidden":"auto", padding:fullHeight?0:"28px 32px", background:"#0d0d12", display:fullHeight?"flex":"block", flexDirection:fullHeight?"column":undefined }}>
           {renderPage()}
         </div>
