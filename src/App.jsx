@@ -1597,6 +1597,55 @@ const AccountingTab = ({ node }) => {
     } catch (err) { alert(err.message); }
   };
 
+  // ── Extract Payout ──
+  // Local-date YYYY-MM-DD (avoids toISOString shifting the day across timezones)
+  const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+  const [payoutOpen, setPayoutOpen] = useState(false);
+  const [payoutStart, setPayoutStart] = useState(() => { const d = new Date(); d.setDate(d.getDate()-6); return ymd(d); });
+  const [payoutEnd, setPayoutEnd] = useState(() => ymd(new Date()));
+  const [payoutRows, setPayoutRows] = useState(null);
+  const [payoutLoading, setPayoutLoading] = useState(false);
+  const [payoutError, setPayoutError] = useState("");
+  const [payoutCopied, setPayoutCopied] = useState(false);
+
+  const loadPayout = async () => {
+    if (!payoutStart || !payoutEnd || payoutStart > payoutEnd) { setPayoutError("Pick a valid start and end date."); setPayoutRows(null); return; }
+    setPayoutLoading(true); setPayoutError(""); setPayoutCopied(false);
+    try {
+      const res = await api(`/analytics/${node.id}?start=${payoutStart}&end=${payoutEnd}`);
+      // Same profit value the Analytics → Contractors table shows: revenue × cut%
+      const rows = (res.workers || []).map(w => ({
+        name: w.username,
+        profit: parseFloat(w.revenue||0)*(parseFloat(w.cut_percentage||0)/100),
+      })).sort((a,b) => b.profit - a.profit);
+      setPayoutRows(rows);
+    } catch (err) { setPayoutError(err.message || "Failed to load payout"); setPayoutRows(null); }
+    finally { setPayoutLoading(false); }
+  };
+
+  useEffect(() => { if (payoutOpen) loadPayout(); }, [payoutOpen, payoutStart, payoutEnd, node.id]);
+
+  const payoutText = (payoutRows || []).map(r => `${r.name} $${r.profit.toFixed(2)}`).join("\n");
+
+  const copyPayout = async () => {
+    try { await navigator.clipboard.writeText(payoutText); }
+    catch {
+      const ta = document.createElement("textarea");
+      ta.value = payoutText; document.body.appendChild(ta); ta.select();
+      document.execCommand("copy"); document.body.removeChild(ta);
+    }
+    setPayoutCopied(true); setTimeout(() => setPayoutCopied(false), 2000);
+  };
+
+  const downloadPayout = () => {
+    const blob = new Blob([payoutText + "\n"], { type:"text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `payout_${payoutStart}_to_${payoutEnd}.txt`;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
   const contractorIds = new Set(contractors.map(c => c.revolt_id).filter(Boolean));
   const nonContractors = members.filter(m => !contractorIds.has(m.revolt_id));
 
@@ -1644,7 +1693,45 @@ const AccountingTab = ({ node }) => {
             </div>
           ))}
         </div>
+        <div style={{ padding:"12px 20px", borderTop:"1px solid #1e1e2e", display:"flex", justifyContent:"flex-end" }}>
+          <button onClick={() => setPayoutOpen(true)} style={{ ...S.btn("#34d398"), fontSize:12, padding:"6px 14px" }}>💸 Extract Payout</button>
+        </div>
       </div>
+
+      {/* Extract Payout modal */}
+      {payoutOpen && (
+        <div style={{ position:"fixed", inset:0, background:"#00000088", display:"flex", alignItems:"center", justifyContent:"center", zIndex:200 }} onClick={() => setPayoutOpen(false)}>
+          <div style={{ ...S.card, padding:"24px", width:440, maxWidth:"92vw" }} onClick={e=>e.stopPropagation()}>
+            <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:16 }}>
+              <h3 style={{ fontSize:16, fontWeight:700 }}>Extract Payout</h3>
+              <button style={{ ...S.btnOutline, padding:"4px 10px" }} onClick={() => setPayoutOpen(false)}>✕</button>
+            </div>
+            <div style={{ display:"flex", gap:10, marginBottom:14 }}>
+              <div style={{ flex:1 }}>
+                <label style={{ display:"block", fontSize:12, color:"#8080a0", marginBottom:6 }}>Start</label>
+                <input type="date" value={payoutStart} onChange={e=>setPayoutStart(e.target.value)} style={S.input}/>
+              </div>
+              <div style={{ flex:1 }}>
+                <label style={{ display:"block", fontSize:12, color:"#8080a0", marginBottom:6 }}>End</label>
+                <input type="date" value={payoutEnd} onChange={e=>setPayoutEnd(e.target.value)} style={S.input}/>
+              </div>
+            </div>
+            {payoutLoading ? (
+              <div style={{ display:"flex", gap:10, color:"#6060a0", fontSize:13, padding:"16px 0" }}><Spinner size={14}/> Loading...</div>
+            ) : payoutError ? (
+              <div style={{ color:"#e05050", fontSize:13, padding:"16px 0" }}>{payoutError}</div>
+            ) : !payoutRows?.length ? (
+              <div style={{ color:"#4040a0", fontSize:13, textAlign:"center", padding:"16px 0" }}>No contractor activity in this range.</div>
+            ) : (
+              <pre style={{ background:"#0f0f18", border:"1px solid #2a2a3e", borderRadius:8, padding:"12px 14px", fontSize:13, color:"#e2e2f0", fontFamily:"ui-monospace, Menlo, Consolas, monospace", whiteSpace:"pre-wrap", maxHeight:300, overflow:"auto", margin:0 }}>{payoutText}</pre>
+            )}
+            <div style={{ display:"flex", gap:10, marginTop:16 }}>
+              <button onClick={copyPayout} disabled={!payoutRows?.length || payoutLoading} style={{ ...S.btn("#34d398"), flex:1, justifyContent:"center", opacity:(!payoutRows?.length || payoutLoading)?0.5:1 }}>{payoutCopied ? "✓ Copied" : "Copy to clipboard"}</button>
+              <button onClick={downloadPayout} disabled={!payoutRows?.length || payoutLoading} style={{ ...S.btnOutline, opacity:(!payoutRows?.length || payoutLoading)?0.5:1 }}>Download .txt</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Add from Revolt server */}
       <div style={{ ...S.card, marginBottom:16 }}>
