@@ -285,18 +285,15 @@ const HubPage = ({ user, nodes, setPage, setSelectedNode }) => {
   useEffect(() => {
     setTimeout(() => setToast(false), 4000);
     const load = async () => {
-      if (!nodes.length) return;
-      let totalRevenue=0, totalTickets=0, activeUsers=0;
-      const today = new Date().toISOString().split('T')[0];
-      for (const node of nodes) {
-        try {
-          const data = await api(`/analytics/${node.id}?start=${today}&end=${today}`);
-          totalRevenue += parseFloat(data.overview?.total_revenue||0);
-          totalTickets += parseInt(data.overview?.paid_tickets||0);
-          activeUsers += parseInt(data.overview?.unique_customers||0);
-        } catch {}
+      // One server-side sum across every node the user owns or works on, with
+      // "today" bounded in the viewer's local timezone (not UTC).
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "America/New_York";
+      try {
+        const data = await api(`/analytics/summary/today?tz=${encodeURIComponent(tz)}`);
+        setStats({ revenue:data.revenue, paidTickets:data.paid_tickets, activeUsers:data.active_users });
+      } catch {
+        setStats({ error:true });
       }
-      setStats({ revenue:totalRevenue, paidTickets:totalTickets, activeUsers });
     };
     load();
   }, [nodes]);
@@ -317,7 +314,7 @@ const HubPage = ({ user, nodes, setPage, setSelectedNode }) => {
           <div style={{ position:"absolute", right:20, top:20, fontSize:70, opacity:0.06, fontWeight:900 }}>$</div>
           <div style={{ fontSize:10, textTransform:"uppercase", letterSpacing:2, color:"#34d39866", marginBottom:8, fontWeight:700 }}>TODAY'S REVENUE</div>
           <div style={{ fontSize:40, fontWeight:900, color:"#34d398", marginBottom:8 }}>
-            {stats ? `$${stats.revenue.toFixed(2)}` : <Spinner/>}
+            {!stats ? <Spinner/> : stats.error ? "—" : `$${stats.revenue.toFixed(2)}`}
           </div>
           <div style={{ fontSize:12, color:"#5060a0", lineHeight:1.6 }}>Live data from all your active nodes.</div>
         </div>
