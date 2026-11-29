@@ -236,7 +236,9 @@ const MiniChart = ({ data = [], color = "#6c4fd8", valueKey = "revenue" }) => {
 };
 
 // ─── TOP BAR ─────────────────────────────────────────────────────────────────
-const TopBar = ({ user, onLogout, showNotifs, setShowNotifs, setPage, setSelectedNode, showUserMenu, setShowUserMenu }) => (
+const fmtNotifDate = (d) => new Date(d).toLocaleString([], { month:"short", day:"numeric", year:"numeric", hour:"numeric", minute:"2-digit" });
+
+const TopBar = ({ user, onLogout, showNotifs, setShowNotifs, setPage, setSelectedNode, showUserMenu, setShowUserMenu, notifications = [], unreadCount = 0 }) => (
   <div style={S.topbar}>
     <div style={{ display:"flex", alignItems:"center", gap:10, cursor:"pointer" }} onClick={() => { setPage("hub"); setSelectedNode(null); }}>
       <img src="/logo.png" alt="BoostChat" style={{ width:30, height:30, borderRadius:8 }}/>
@@ -246,12 +248,27 @@ const TopBar = ({ user, onLogout, showNotifs, setShowNotifs, setPage, setSelecte
       <div style={{ position:"relative" }}>
         <button onClick={e=>{ e.stopPropagation(); setShowNotifs(v=>!v); }} style={{ ...S.btnOutline, padding:"5px 10px", position:"relative" }}>
           🔔
-          <span style={{ position:"absolute", top:-5, right:-5, background:"#e05050", borderRadius:"50%", width:17, height:17, fontSize:9, display:"flex", alignItems:"center", justifyContent:"center", color:"#fff", fontWeight:700 }}>!</span>
+          {unreadCount > 0 && (
+            <span style={{ position:"absolute", top:-5, right:-5, background:"#e05050", borderRadius:9, minWidth:17, height:17, padding:"0 4px", boxSizing:"border-box", fontSize:9, display:"flex", alignItems:"center", justifyContent:"center", color:"#fff", fontWeight:700 }}>{unreadCount > 9 ? "9+" : unreadCount}</span>
+          )}
         </button>
         {showNotifs && (
-          <div style={{ position:"absolute", right:0, top:42, width:300, ...S.card, zIndex:100, boxShadow:"0 20px 60px #00000090" }} onClick={e=>e.stopPropagation()}>
+          <div style={{ position:"absolute", right:0, top:42, width:320, ...S.card, zIndex:100, boxShadow:"0 20px 60px #00000090" }} onClick={e=>e.stopPropagation()}>
             <div style={{ padding:"12px 16px", borderBottom:"1px solid #1e1e2e", fontWeight:700, fontSize:13 }}>Notifications</div>
-            <div style={{ padding:"20px", textAlign:"center", color:"#5050a0", fontSize:13 }}>No new notifications</div>
+            {notifications.length === 0 ? (
+              <div style={{ padding:"20px", textAlign:"center", color:"#5050a0", fontSize:13 }}>No new notifications</div>
+            ) : (
+              <div style={{ maxHeight:360, overflowY:"auto" }}>
+                {notifications.slice(0, 5).map(n => (
+                  <div key={n.id} style={{ padding:"12px 16px", borderBottom:"1px solid #1e1e2e" }}>
+                    <div style={{ fontSize:13, color:"#d0d0e8", whiteSpace:"pre-wrap", wordBreak:"break-word", lineHeight:1.45 }}>{n.message}</div>
+                    <div style={{ fontSize:10, color:"#5050a0", marginTop:6 }}>{fmtNotifDate(n.created_at)}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+            <button onClick={() => { setShowNotifs(false); setPage("notifications"); setSelectedNode(null); }}
+              style={{ width:"100%", padding:"10px 16px", background:"transparent", border:"none", color:"#a78bfa", fontSize:12, fontWeight:700, cursor:"pointer" }}>View all →</button>
           </div>
         )}
       </div>
@@ -3388,6 +3405,32 @@ const AnalyticsPage = ({ selectedNode, nodes }) => {
   );
 };
 
+// ─── NOTIFICATIONS PAGE ──────────────────────────────────────────────────────
+// Platform-wide update messages (sent via onechat-backend/scripts/send-notification.js)
+const NotificationsPage = ({ notifications, loading, onRefresh }) => {
+  useEffect(() => { onRefresh(); }, [onRefresh]);
+  return (
+    <div style={{ padding:"32px", maxWidth:760 }}>
+      <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:16 }}>
+        <h1 style={{ fontSize:24, fontWeight:800 }}>Notifications</h1>
+        <button onClick={onRefresh} disabled={loading} style={{ ...S.btnOutline, fontSize:12, padding:"5px 12px", display:"flex", alignItems:"center", gap:6 }}>
+          {loading ? <Spinner size={12}/> : "↻"} Refresh
+        </button>
+      </div>
+      {loading && notifications.length === 0 ? (
+        <div style={{ display:"flex", gap:10, color:"#6060a0", fontSize:13 }}><Spinner size={14}/> Loading...</div>
+      ) : notifications.length === 0 ? (
+        <div style={{ ...S.card, padding:"48px", textAlign:"center", color:"#4040a0" }}>No notifications yet.</div>
+      ) : notifications.map(n => (
+        <div key={n.id} style={{ ...S.card, padding:"16px 20px", marginBottom:10 }}>
+          <div style={{ fontSize:14, color:"#d0d0e8", whiteSpace:"pre-wrap", wordBreak:"break-word", lineHeight:1.5 }}>{n.message}</div>
+          <div style={{ fontSize:11, color:"#5050a0", marginTop:10 }}>{fmtNotifDate(n.created_at)}</div>
+        </div>
+      ))}
+    </div>
+  );
+};
+
 // ─── SETTINGS PAGE ────────────────────────────────────────────────────────────
 const SettingsPage = ({ user, onUpdate }) => {
   const [editField, setEditField] = useState(null);
@@ -4290,6 +4333,34 @@ export default function App() {
   const [collapsed, setCollapsed] = useState(false);
   const [showNotifs, setShowNotifs] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
+  const [notifications, setNotifications] = useState([]);
+  const [notificationsLoading, setNotificationsLoading] = useState(false);
+
+  const loadNotifications = useCallback(async () => {
+    setNotificationsLoading(true);
+    try { const data = await api("/notifications"); setNotifications(data.notifications || []); }
+    catch (err) { console.error("Failed to load notifications:", err); }
+    finally { setNotificationsLoading(false); }
+  }, []);
+
+  // Load on login, and refresh whenever the bell dropdown is opened
+  useEffect(() => { if (user) loadNotifications(); }, [user, loadNotifications]);
+  useEffect(() => { if (user && showNotifs) loadNotifications(); }, [user, showNotifs, loadNotifications]);
+
+  // Unread tracking — browser-only (localStorage), per user, no DB table.
+  // Stores the highest notification id this user has seen in this browser.
+  const notifSeenKey = user?.id ? `oc_notif_seen_${user.id}` : null;
+  const readSeenId = useCallback(() => (notifSeenKey && parseInt(localStorage.getItem(notifSeenKey) || "0", 10)) || 0, [notifSeenKey]);
+  const [notifSeenId, setNotifSeenId] = useState(0);
+  useEffect(() => { setNotifSeenId(readSeenId()); }, [readSeenId]);
+  // Opening the bell (or the Notifications page) marks everything currently loaded as seen
+  useEffect(() => {
+    if (!notifSeenKey || !notifications.length || !(showNotifs || page === "notifications")) return;
+    const maxId = Math.max(readSeenId(), ...notifications.map(n => n.id));
+    localStorage.setItem(notifSeenKey, String(maxId));
+    setNotifSeenId(maxId);
+  }, [notifSeenKey, notifications, showNotifs, page, readSeenId]);
+  const unreadNotifCount = notifications.filter(n => n.id > notifSeenId).length;
 
   useEffect(() => {
     const checkAuth = async () => {
@@ -4363,6 +4434,7 @@ export default function App() {
       case "tickets": return <TicketsPage selectedNode={selectedNode}/>;
       case "analytics": return <AnalyticsPage selectedNode={selectedNode} nodes={nodes}/>;
       case "settings": return <SettingsPage user={user} onUpdate={(u) => setUser(u)}/>;
+      case "notifications": return <NotificationsPage notifications={notifications} loading={notificationsLoading} onRefresh={loadNotifications}/>;
       case "reports": return <div style={{ padding:"32px" }}><h1 style={{ fontSize:24, fontWeight:800, marginBottom:16 }}>Reports</h1><div style={{ ...S.card, padding:"48px", textAlign:"center", color:"#4040a0" }}>Report generation coming soon.</div></div>;
       case "logs": return <NodeLogsPage selectedNode={selectedNode} nodes={nodes}/>;
       case "system-logs": return isSuperadmin ? <SystemLogsPage/> : <div style={{ padding:"32px", color:"#9090c0" }}>Access denied.</div>;
@@ -4385,7 +4457,7 @@ export default function App() {
         button { font-family:inherit; }
         @keyframes spin { to { transform:rotate(360deg); } }
       `}</style>
-      <TopBar user={user} onLogout={handleLogout} showNotifs={showNotifs} setShowNotifs={setShowNotifs} setPage={setPage} setSelectedNode={setSelectedNode} showUserMenu={showUserMenu} setShowUserMenu={setShowUserMenu}/>
+      <TopBar user={user} onLogout={handleLogout} showNotifs={showNotifs} setShowNotifs={setShowNotifs} setPage={setPage} setSelectedNode={setSelectedNode} showUserMenu={showUserMenu} setShowUserMenu={setShowUserMenu} notifications={notifications} unreadCount={unreadNotifCount}/>
       <div style={{ display:"flex", flex:1, overflow:"hidden" }}>
         <Sidebar page={page} setPage={setPage} nodes={nodes} nodesLoading={nodesLoading} selectedNode={selectedNode} setSelectedNode={setSelectedNode} collapsed={collapsed} setCollapsed={setCollapsed} isSuperadmin={isSuperadmin} onReorderNodes={reorderNodes}/>
         <div style={{ flex:1, overflowY:fullHeight?"hidden":"auto", padding:fullHeight?0:"28px 32px", background:"#0d0d12", display:fullHeight?"flex":"block", flexDirection:fullHeight?"column":undefined }}>
