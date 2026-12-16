@@ -2275,27 +2275,14 @@ const TicketDetailPanel = ({ ticket, onClose }) => {
     load();
   }, [ticket.id]);
 
+  // The backend calls Claude with its own key; on failure it returns a friendly message in `error`.
   const summarize = async () => {
     if (!detail?.messages?.length) return;
     setSummarizing(true);
     try {
-      const conversation = detail.messages.map(m =>
-        `${m.sender_name || m.sender_type}: ${m.content || '[media]'}`
-      ).join('\n');
-      const res = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: 'claude-sonnet-4-20250514',
-          max_tokens: 300,
-          messages: [{ role: 'user', content: `Summarize this customer support conversation in 2-3 sentences. Focus on what the customer needed, what the worker did, and the outcome:
-
-${conversation}` }]
-        })
-      });
-      const data = await res.json();
-      setSummary(data.content?.[0]?.text || 'Could not generate summary.');
-    } catch (err) { setSummary('Could not generate summary.'); }
+      const data = await api(`/tickets/${ticket.id}/summary`, { method: "POST" });
+      setSummary(data.summary || 'Could not generate summary.');
+    } catch (err) { setSummary(err.message || 'Could not generate summary.'); }
     finally { setSummarizing(false); }
   };
 
